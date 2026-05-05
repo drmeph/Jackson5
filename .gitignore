@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDEs
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+
+# Jackson5 — local-only state
+memory/
+*.log
+
+# User config (lives in ~/.jackson5/, but ignore if anyone drops one here)
+config.json
+
+# Claude Code per-machine settings (not shared across devs)
+.claude/settings.local.json

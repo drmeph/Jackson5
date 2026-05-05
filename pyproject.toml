@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jackson5-harness"
+version = "0.1.0"
+description = "Jackson5 — 5-agent AI coding harness (Architect / Coder / Reviewer / Tester / Ops) with mandatory human approval gates."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Proprietary" }
+authors = [{ name = "Dorfer Tech Corp" }]
+dependencies = [
+    "typer>=0.12",
+    "rich>=13.7",
+]
+
+[project.scripts]
+harness = "harness.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["harness*"]
+exclude = ["tests*"]

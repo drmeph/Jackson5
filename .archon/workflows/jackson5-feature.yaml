@@ -1,0 +1,191 @@
+name: jackson5-feature
+description: |
+  Use when: User runs the Jackson5 5-agent harness against a feature spec.
+  Triggers: "jackson5", "run jackson5".
+
+  Input: $ARGUMENTS = absolute path to a spec markdown file.
+  Does: Architect → Coder + Tester(black-box) (parallel) → Tester(unit) → Reviewer
+        → Ops with three human approval gates.
+  NOT for: Single-file fixes, planning without implementation, or PR reviews.
+
+  Role boundaries are enforced two ways:
+    1. Per-node `allowed_tools` / `denied_tools`.
+    2. Each agent's role rules in .archon/commands/<role>.md (loaded by prompt).
+
+  v1 limitation: gates are one-shot. APPROVED -> continue. Any other response is
+  passed downstream as feedback but does NOT loop back. Use the bash runner
+  (scripts/run-workflow.sh) if you need iterative gate-rejection.
+
+provider: claude
+
+nodes:
+  # ── ARCHITECT ────────────────────────────────────────────────────────────
+  - id: architect
+    model: opus
+    context: fresh
+    allowed_tools: [Read, Write, Edit, Bash]
+    prompt: |
+      Read `.archon/commands/architect.md` first and follow its rules strictly
+      for the rest of this task.
+
+      The input feature spec is at: $ARGUMENTS
+
+      Produce `planning/spec.md` per your role rules. Do not modify any file
+      outside `planning/`.
+
+  # ── GATE 1 ───────────────────────────────────────────────────────────────
+  - id: gate_1_architect_review
+    depends_on: [architect]
+    approval:
+      message: |
+        ── GATE 1: Architect's spec ──────────────────────────────
+        The Architect has written planning/spec.md. Open it and review.
+
+        Reply with one of:
+          • APPROVED              — proceed to Coder + Tester
+          • <change description>  — feedback gets passed to downstream agents
+                                     as additional instructions, but the
+                                     Architect node will NOT re-run in the
+                                     Archon path. (Use the bash runner for
+                                     iterative gate-rejection.)
+      capture_response: true
+
+  # ── CODER + TESTER (black-box) — parallel ────────────────────────────────
+  - id: coder
+    model: sonnet
+    depends_on: [gate_1_architect_review]
+    context: fresh
+    allowed_tools: [Read, Write, Edit, Bash]
+    prompt: |
+      Read `.archon/commands/coder.md` first and follow its rules strictly.
+
+      Read `planning/spec.md`. Implement the feature.
+
+      Hard reminders from your role: NEVER touch infra config (`.github/`,
+      `Dockerfile`, `docker-compose*`). NEVER write tests (`tests/`). The
+      Tester and Ops agents own those.
+
+      Gate 1 feedback (may be "APPROVED" — ignore in that case):
+      $gate_1_architect_review.output
+
+  - id: tester_blackbox
+    model: sonnet
+    depends_on: [gate_1_architect_review]
+    context: fresh
+    allowed_tools: [Read, Write, Edit, Bash]
+    prompt: |
+      Read `.archon/commands/tester.md` first and follow its rules strictly.
+
+      You are in MODE A (black-box). Read `planning/spec.md`. Write API /
+      E2E / component tests in `tests/blackbox/` that target the contract
+      the spec describes. They will fail until the Coder finishes — that's
+      expected.
+
+      Hard reminder: NEVER edit `src/` or infra config.
+
+  # ── TESTER (unit) — after Coder ──────────────────────────────────────────
+  - id: tester_unit
+    model: sonnet
+    depends_on: [coder]
+    context: fresh
+    allowed_tools: [Read, Write, Edit, Bash]
+    prompt: |
+      Read `.archon/commands/tester.md` first and follow its rules strictly.
+
+      You are in MODE B (unit). Read `planning/spec.md` and the Coder's diff
+      (`git diff`). Write unit tests in `tests/unit/`. Run the full suite at
+      the end and report pass/fail.
+
+      Hard reminder: NEVER edit `src/` or infra config.
+
+  # ── REVIEWER (read-only) ─────────────────────────────────────────────────
+  # Reviewer cannot write or edit anything. The review goes into the agent's
+  # final response, which the persist_review node writes to disk.
+  - id: reviewer
+    model: opus
+    depends_on: [coder, tester_blackbox, tester_unit]
+    context: fresh
+    allowed_tools: [Read, Bash]
+    denied_tools: [Write, Edit]
+    prompt: |
+      Read `.archon/commands/reviewer.md` first and follow its rules strictly.
+
+      Use Bash with `git diff`, `git log`, `cat`, `ls` to inspect the diff
+      and the new test files. Compare against `planning/spec.md`.
+
+      You CANNOT use Write or Edit — they are denied at the tool level.
+      Output the full review markdown as your final response. The next node
+      will persist it to `planning/review.md` for you.
+
+  - id: persist_review
+    depends_on: [reviewer]
+    bash: |
+      mkdir -p planning
+      cat > planning/review.md <<'JACKSON5_REVIEW_EOF'
+      $reviewer.output
+      JACKSON5_REVIEW_EOF
+      echo "Wrote planning/review.md ($(wc -c < planning/review.md) bytes)"
+
+  # ── GATE 2 ───────────────────────────────────────────────────────────────
+  - id: gate_2_reviewer_review
+    depends_on: [persist_review]
+    approval:
+      message: |
+        ── GATE 2: Reviewer's findings ────────────────────────────
+        Reviewer's findings are in planning/review.md.
+
+        Reply with one of:
+          • APPROVED              — proceed to Ops
+          • <change description>  — feedback is passed to Ops as additional
+                                     context. The Coder/Reviewer do NOT
+                                     re-run in the Archon path. Use the bash
+                                     runner for iterative revision.
+      capture_response: true
+
+  # ── OPS ──────────────────────────────────────────────────────────────────
+  - id: ops
+    model: sonnet
+    depends_on: [gate_2_reviewer_review]
+    context: fresh
+    allowed_tools: [Read, Write, Edit, Bash]
+    prompt: |
+      Read `.archon/commands/ops.md` first and follow its rules strictly.
+
+      Read `planning/spec.md` (esp. the CI/CD impact section) and the diff.
+      Apply the minimal infra changes needed. Write `planning/deploy-notes.md`.
+
+      Hard reminder: NEVER edit `src/` or `tests/`. Only infra files.
+
+      Gate 2 feedback (may be "APPROVED" — ignore in that case):
+      $gate_2_reviewer_review.output
+
+  # ── GATE 3 (final) ───────────────────────────────────────────────────────
+  - id: gate_3_ops_review
+    depends_on: [ops]
+    approval:
+      message: |
+        ── GATE 3: Final approval before merge ────────────────────
+        planning/deploy-notes.md is ready. This is the last gate before any
+        deploy-affecting changes can land.
+
+        Reply with one of:
+          • APPROVED   — workflow completes, harness CLI updates project memory
+          • ABORTED    — workflow halts, no memory update
+      capture_response: true
+
+  # ── FINAL CHECK — fail the workflow if Gate 3 was not APPROVED ───────────
+  # The harness CLI only updates project memory on a clean (exit 0) workflow.
+  - id: final_check
+    depends_on: [gate_3_ops_review]
+    bash: |
+      RESPONSE=$(cat <<'JACKSON5_GATE3_EOF'
+      $gate_3_ops_review.output
+      JACKSON5_GATE3_EOF
+      )
+      if echo "$RESPONSE" | grep -qiE '^[[:space:]]*APPROVED[[:space:]]*$'; then
+        echo "Gate 3: APPROVED — workflow complete."
+      else
+        echo "Gate 3: NOT approved (response was: $RESPONSE)" >&2
+        echo "Halting before any deploy-affecting changes are merged." >&2
+        exit 1
+      fi
